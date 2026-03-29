@@ -1,0 +1,11 @@
+# Python 缓存文件
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 虚拟环境（如果你以后建了的话）
+venv/
+env/
+
+# Mac 系统垃圾文件
+.DS_Store
