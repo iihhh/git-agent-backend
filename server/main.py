@@ -45,12 +45,12 @@ app = FastAPI(lifespan=lifespan)
 # 3. 心跳检测接口
 @app.get("/heartbeat")
 async def heartbeat():
-    # 组长要求返回它活着的状态
+    # 要求返回它活着的状态
     return {"status": "healthy"}
 
-# 备注：接下来我们要在这里加 /execute 接口去实际执行 Bash/Git 命令
+# 备注：在这里加 /execute 接口去实际执行 Bash/Git 命令
 #--- 1. 定义接收的数据模型 ---
-# 组长要求：可以传1个字符串，也可以传个列表
+# 满足要求：可以传1个字符串，也可以传个列表
 class CommandRequest(BaseModel):
     command: Union[str, List[str]]
 
