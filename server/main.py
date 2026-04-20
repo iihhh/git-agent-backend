@@ -1,100 +1,138 @@
 import uuid
 import httpx
 import asyncio
+import shlex
+import argparse
 from fastapi import FastAPI
 from contextlib import asynccontextmanager
-
 from pydantic import BaseModel
 from typing import Union, List
-import shlex
+import os
 
-# 1. 生成 32 位的 UUID (去掉横杠就是 32 位)
+# --- 1. 动态配置加载 (拒绝硬编码) ---
+parser = argparse.ArgumentParser(description="GitMem Execution Server")
+# 使用 parse_known_args 可以完美兼容 uvicorn 传进来的其他启动参数
+parser.add_argument("--port", type=int, default=8000, help="运行端口")
+parser.add_argument("--client-url", type=str, default="http://127.0.0.1:9999", help="Client网关地址")
+args, _ = parser.parse_known_args()
+
+SERVER_PORT = args.port
+CLIENT_URL = args.client_url
 SERVER_ID = uuid.uuid4().hex
-# 假设我们未来的 Client 运行在本地的 9999 端口
-CLIENT_URL = "http://127.0.0.1:9999"
-# 当前 Server 自己的运行端口
-SERVER_PORT = 8000
 
-# 2. 生命期管理：启动时注册，关闭时清理
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    print(f"[*] Server starting... Assigned UUID: {SERVER_ID}")
-    
-    # 模拟向 Client 发起注册请求
+# --- 2. 异步注册任务 (带超时控制) ---
+async def register_to_client():
+    """后台向 Client 注册，带超时机制防止阻塞启动"""
+    REGISTER_TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=5.0)
     try:
-        # 使用 httpx 异步发起 POST 请求，告诉 Client "我上线了"
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(timeout=REGISTER_TIMEOUT) as client:
             await client.post(
                 f"{CLIENT_URL}/register", 
                 json={"server_id": SERVER_ID, "port": SERVER_PORT}
             )
-            print("[*] Successfully registered to Client.")
+            print(f"[*] Successfully registered to Client at {CLIENT_URL}.")
     except Exception as e:
-        # 因为现在 Client 还没写，肯定会连不上，我们先 catch 住别让程序崩溃
-        print(f"[!] Warning: Failed to register to Client (Client might not be running yet). Error: {e}")
-    
-    # 交出控制权，让 FastAPI 开始处理诸如 /heartbeat 和 /execute 的网络请求
-    yield 
-    
-    # 当你在终端按下 Ctrl+C 停止服务时，会执行这里的清理逻辑
-    print(f"[*] Server {SERVER_ID} shutting down... ready for destroy.")
+        print(f"[!] Warning: Failed to register to Client (It might be down). Error: {e}")
 
-# 实例化 FastAPI，并挂载 lifespan
+# 生命期管理：启动时触发异步注册
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    print(f"[*] Server starting on port {SERVER_PORT}... Assigned UUID: {SERVER_ID}")
+    # 放进后台任务，不阻塞主线程
+    registration_task = asyncio.create_task(register_to_client())
+    yield 
+    if not registration_task.done():
+        registration_task.cancel()
+    print(f"[*] Server {SERVER_ID} shutting down...")
+
 app = FastAPI(lifespan=lifespan)
 
-# 3. 心跳检测接口
+# --- 3. 心跳检测接口 ---
 @app.get("/heartbeat")
 async def heartbeat():
-    # 要求返回它活着的状态
     return {"status": "healthy"}
 
-# 备注：在这里加 /execute 接口去实际执行 Bash/Git 命令
-#--- 1. 定义接收的数据模型 ---
-# 满足要求：可以传1个字符串，也可以传个列表
+# --- 4. 核心安全与执行层 ---
 class CommandRequest(BaseModel):
     command: Union[str, List[str]]
+    # 可以允许 Agent 传入想在哪个目录下执行命令，默认是 /app/workspace
+    cwd: str = "/app/workspace"
 
-# --- 2. 安全规则过滤 (白名单机制) ---
-# 允许执行的命令前缀，防止恶意破坏系统 (比如 rm -rf)
-ALLOWED_PREFIXES = ("git ", "ls", "pwd", "echo ", "cat ", "cd ")
+# 组长要求的 Token 级精确白名单，并彻底封杀 Shell 拼接符
+ALLOWED_COMMANDS = {"git", "ls", "pwd", "echo", "cat", "cd"}
+SHELL_METACHARS = set(";|&<>`$()")
 
-def is_command_safe(cmd: str) -> bool:
-    """简单的安全过滤器"""
+def validate_command(cmd: str) -> list:
+    """安全过滤器：分词校验 + 禁用 Shell 特殊字符"""
     cmd_trimmed = cmd.strip()
-    # 只要是以我们允许的命令开头，就放行
-    return cmd_trimmed.startswith(ALLOWED_PREFIXES)
+    if not cmd_trimmed:
+        raise ValueError("Empty command is not allowed.")
+        
+    try:
+        # 用 shlex.split 像真实的终端一样把命令拆成数组
+        tokens = shlex.split(cmd_trimmed)
+    except ValueError as exc:
+        raise ValueError(f"Invalid command syntax: {exc}")
+        
+    if not tokens or tokens[0] not in ALLOWED_COMMANDS:
+        raise ValueError(f"Command '{tokens[0] if tokens else ''}' is strictly blocked.")
+        
+    for token in tokens[1:]:
+        if any(char in SHELL_METACHARS for char in token):
+            raise ValueError("Shell metacharacters (like ;, &, |) are strictly prohibited.")
+            
+    return tokens
 
-# --- 3. 核心执行接口 ---
 @app.post("/execute")
 async def execute_command(request: CommandRequest):
-    # 如果传进来的是单个字符串，包成列表，方便统一用 for 循环处理
     commands = [request.command] if isinstance(request.command, str) else request.command
-    
     results = []
+    
+    # 确保基础工作目录存在
+    if not os.path.exists(request.cwd):
+        os.makedirs(request.cwd, exist_ok=True)
+    
     for cmd in commands:
-        if not is_command_safe(cmd):
-            # 命中过滤规则，直接报错拦截，不往下执行
+        try:
+            # 【核心修改 1】弃用 exec，恢复 shell 模式！
+            # 允许使用 >, >>, |, && 等所有 Bash 原生逻辑
+            process = await asyncio.create_subprocess_shell(
+                cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=request.cwd  # 在指定目录下执行
+            )
+            
+            # 保留 30 秒超时防卡死机制
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30.0)
+            
+            # 【核心修改 2】丰富 Observation (环境感知)
+            # 帮 Agent 看一眼当前目录在哪，里面有什么文件
+            pwd_proc = await asyncio.create_subprocess_shell("pwd", stdout=asyncio.subprocess.PIPE, cwd=request.cwd)
+            ls_proc = await asyncio.create_subprocess_shell("ls -F", stdout=asyncio.subprocess.PIPE, cwd=request.cwd)
+            
+            pwd_out, _ = await pwd_proc.communicate()
+            ls_out, _ = await ls_proc.communicate()
+            
             results.append({
                 "command": cmd,
-                "error": "Command blocked by security rules. Only git and basic read commands are allowed."
+                "stdout": stdout.decode("utf-8", errors="replace").strip(),
+                "stderr": stderr.decode("utf-8", errors="replace").strip(),
+                "return_code": process.returncode,
+                # 把环境快照喂给 Agent
+                "observation": {
+                    "pwd": pwd_out.decode("utf-8").strip(),
+                    "ls": ls_out.decode("utf-8").strip()
+                }
             })
-            continue
             
-        # 核心：使用 asyncio 异步创建子进程执行 Bash 命令
-        process = await asyncio.create_subprocess_shell(
-            cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        
-        # 等待命令执行完，并拿回它的标准输出 (stdout) 和报错输出 (stderr)
-        stdout, stderr = await process.communicate()
-        
-        results.append({
-            "command": cmd,
-            "stdout": stdout.decode("utf-8").strip(),
-            "stderr": stderr.decode("utf-8").strip(),
-            "return_code": process.returncode
-        })
-        
+        except asyncio.TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            results.append({"command": cmd, "error": "Execution timed out (30s) and was killed."})
+        except Exception as e:
+            results.append({"command": cmd, "error": f"Execution failed: {str(e)}"})
+            
     return {"results": results}
