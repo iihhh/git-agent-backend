@@ -11,9 +11,9 @@ import os
 
 # --- 1. 动态配置加载 (拒绝硬编码) ---
 parser = argparse.ArgumentParser(description="GitMem Execution Server")
-# 使用 parse_known_args 可以完美兼容 uvicorn 传进来的其他启动参数
 parser.add_argument("--port", type=int, default=8000, help="运行端口")
-parser.add_argument("--client-url", type=str, default="http://127.0.0.1:9999", help="Client网关地址")
+# 【核心修复1】这里改成了 client:9999
+parser.add_argument("--client-url", type=str, default="http://client:9999", help="Client网关地址")
 args, _ = parser.parse_known_args()
 
 SERVER_PORT = args.port
@@ -28,12 +28,12 @@ async def register_to_client():
         async with httpx.AsyncClient(timeout=REGISTER_TIMEOUT) as client:
             await client.post(
                 f"{CLIENT_URL}/register", 
-                json={"server_id": SERVER_ID, "port": SERVER_PORT}
+                # 【核心修复2】这里补上了 "host": "server"
+                json={"server_id": SERVER_ID, "host": "server", "port": SERVER_PORT}
             )
             print(f"[*] Successfully registered to Client at {CLIENT_URL}.")
     except Exception as e:
         print(f"[!] Warning: Failed to register to Client (It might be down). Error: {e}")
-
 # 生命期管理：启动时触发异步注册
 @asynccontextmanager
 async def lifespan(app: FastAPI):

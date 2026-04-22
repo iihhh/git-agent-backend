@@ -1,0 +1,11 @@
+services:
+  server:
+    build: ./server
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./server/test_workspace:/app/workspace # 映射记忆存储区
+  client:
+    build: ./client # 假设你 client 文件夹下也有类似的 Dockerfile
+    ports:
+      - "9999:9999"
